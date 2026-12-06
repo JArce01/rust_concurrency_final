@@ -384,3 +384,80 @@ fn should_stop_only_after_arrivals_close() {
     assert!(!Solution::should_stop(&c, false, true)); // jobs still waiting
     assert!(Solution::should_stop(&c, true, true)); // done for real
 }
+
+
+// ---------------------------------------------------------------------------
+// my tests for the new policy (two lines: Io and Cpu)
+// ---------------------------------------------------------------------------
+
+fn job(id: u32, kind: TaskKind, duration_ms: u64) -> WaitingTask {
+    let cpu_cost = if kind == TaskKind::Cpu { 35 } else { 10 };
+    WaitingTask {
+        task: Task {
+            id,
+            kind,
+            duration_ms,
+            cpu_cost,
+        },
+        arrived_at: Duration::ZERO,
+    }
+}
+
+fn free(slots: usize, budget: u32) -> Capacity {
+    Capacity { slots, budget }
+}
+
+// a Cpu job that doesnt fit shouldnt block a cheap Io job behind it (the FCFS problem)
+#[test]
+fn policy_does_not_block_io_behind_cpu() {
+    let mut p = Solution::default();
+    p.push(job(1, TaskKind::Cpu, 100));
+    p.push(job(2, TaskKind::Io, 100));
+    // only 20 budget free: the Cpu job (35) cant fit but the Io job (10) can
+    let j = p.pop(free(5, 20), Duration::ZERO).unwrap();
+    assert_eq!(j.task.id, 2);
+    assert_eq!(p.len(), 1);
+}
+
+// with lots of Cpu work waiting, Io jobs leave room for a 2nd Cpu job
+#[test]
+fn policy_keeps_room_for_second_cpu_job() {
+    let mut p = Solution::default();
+    for id in 1..=10 {
+        p.push(job(id, TaskKind::Cpu, 300));
+    }
+    p.push(job(11, TaskKind::Io, 100));
+    let first = p.pop(free(8, 100), Duration::ZERO).unwrap();
+    assert_eq!(first.task.kind, TaskKind::Cpu);
+    // 1 Cpu running (65 free): the 2nd Cpu goes before the Io job
+    let second = p.pop(free(7, 65), Duration::ZERO).unwrap();
+    assert_eq!(second.task.kind, TaskKind::Cpu);
+    // 2 Cpu running (30 free): a 3rd Cpu cant fit, so now the Io job goes
+    let third = p.pop(free(6, 30), Duration::ZERO).unwrap();
+    assert_eq!(third.task.id, 11);
+}
+
+// never returns a job that doesnt fit, never gets stuck when nothing is running,
+// and len() stays right
+#[test]
+fn policy_respects_capacity_and_never_stalls() {
+    let mut p = Solution::default();
+    for id in 1..=60u32 {
+        let kind = if id % 4 == 0 { TaskKind::Cpu } else { TaskKind::Io };
+        p.push(job(id, kind, (id as u64 * 37) % 400 + 1));
+    }
+    let mut popped = 0;
+    for slots in 0..=NUM_WORKERS {
+        for budget in (0..=CPU_BUDGET).step_by(5) {
+            if let Some(j) = p.pop(free(slots, budget), Duration::ZERO) {
+                assert!(free(slots, budget).fits(&j));
+                popped += 1;
+            }
+            assert_eq!(p.len(), 60 - popped);
+        }
+    }
+    // nothing running = everything free, so it always has to give a job
+    while !p.is_empty() {
+        assert!(p.pop(free(NUM_WORKERS, CPU_BUDGET), Duration::ZERO).is_some());
+    }
+}

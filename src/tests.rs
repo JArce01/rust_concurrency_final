@@ -309,3 +309,78 @@ fn compare_solution_with_baseline() {
         100.0 * (baseline - candidate) / baseline
     );
 }
+
+// MY TESTS
+
+/*
+TEST: Borrowing from the line 70 test, it will check if the worker bug is fixed
+test runs 8 jobs, all arriving at once
+checks all 8 completed
+checks the total time is less than 100 ms
+why 100? because each job is 20 ms. with 8 workers in paralell, the whole thing takes around 20 ms.
+with the old bug, one at a time it takes 160, so under 1200 ms proves they ran in parallel.
+*/
+#[test]
+fn workers_run_jobs_in_parallel() {
+    let result = run_tasks(tasks(8, 10), Duration::ZERO);
+    assert_eq!(result.counters.completed, 8);
+    assert!(
+        result.makespan() < Duration::from_millis(100),
+        "8 x 20 ms jobs took {:?}, workers are not running in parallel",
+        result.makespan()
+    );
+}
+
+// "budget goes over 100"
+// The cost should be reserved when the job is dispatched, not when the worker starts it
+#[test]
+fn budget_is_reserved_at_dispatch() {
+    let mut c = Counters::default();
+    let t = Task {
+        id: 1,
+        kind: TaskKind::Cpu,
+        duration_ms: 10,
+        cpu_cost: 35,
+    };
+    Solution::on_dispatch(&mut c, &t);
+    assert_eq!(c.cpu_reserved, 35); // counted right away
+    let free = Solution::free_cap(&c);
+    assert_eq!(free.budget, CPU_BUDGET - 35); // manager sees less budget free
+    Solution::on_start(&mut c, &t);
+    assert_eq!(c.cpu_reserved, 35); // starting doesn't count it twice
+}
+
+// lots of expensive jobsa t once never go over the limits
+
+#[test]
+fn expensive_burst_never_exceeds_budget() {
+    let result = run_tasks(tasks(20, 35), Duration::ZERO);
+    assert_eq!(result.counters.completed, 20);
+    assert!(result.counters.peak_cpu <= CPU_BUDGET);
+    for sample in &result.samples {
+        assert!(sample.counters.cpu_reserved <= CPU_BUDGET);
+    }
+}
+
+// "jobs stop if there's a quiet pause" 
+// The manager quits as soona s every job that had arrived so far was done, even though more jobs were still coming
+#[test]
+fn manager_keeps_running_through_quiet_pause() {
+    let arrivals = vec![Duration::ZERO, Duration::from_millis(150)];
+    let result = run_tasks_at(tasks(2, 10), arrivals);
+    assert_eq!(result.counters.completed, 2);
+}
+
+#[test]
+fn should_stop_only_after_arrivals_close() {
+    let c = Counters {
+        arrived: 5,
+        dispatched: 5,
+        started: 5,
+        completed: 5,
+        ..Counters::default()
+    };
+    assert!(!Solution::should_stop(&c, true, false)); // quiet pause: keep going
+    assert!(!Solution::should_stop(&c, false, true)); // jobs still waiting
+    assert!(Solution::should_stop(&c, true, true)); // done for real
+}

@@ -41,7 +41,7 @@ impl Solution {
     pub(crate) fn on_dispatch(c: &mut Counters, t: &Task) {
         c.workers_reserved += 1;
         c.dispatched += 1;
-                c.cpu_reserved += t.cpu_cost;
+        c.cpu_reserved += t.cpu_cost;
         if c.cpu_reserved > c.peak_cpu {
             c.peak_cpu = c.cpu_reserved;
         }
@@ -53,7 +53,6 @@ impl Solution {
     // ok NOW the job is actually running so NOW it uses budget. zero wasted budget
     pub(crate) fn on_start(c: &mut Counters, _t: &Task) {
         c.started += 1;
-
     }
 
     // how many workers and how much budget are free. the min(100) is just so it cant
@@ -70,19 +69,24 @@ impl Solution {
     // arrived so far was finished, but jobs come with random gaps, so a quiet
     // moment made the manager quit early and the later jobs never ran
     pub(crate) fn should_stop(_c: &Counters, e: bool, z: bool) -> bool {
-        
-        e && z 
+        e && z
     }
 
     // every worker grabs the next job and runs it. while let is shorter than a loop
     // and the lock is only held for like a nanosecond while it grabs the job
+    // --------------------------------------------- FIRST COMMENT IS ABSOLUTELY WRONG -------------------------------------------
+    // In a while let line, the key you grab in that line isn't given back until THE ENTIRE LOOP BODY FINISHES
     pub(crate) fn run_worker(
         w: usize,
         rx: Arc<Mutex<mpsc::Receiver<WaitingTask>>>,
         p: Arc<Pool>,
     ) -> Vec<TaskRecord> {
         let mut v = Vec::new();
-        while let Ok(x) = rx.lock().unwrap().recv() {
+        loop {
+            let next = rx.lock().unwrap().recv(); // key given back at this ;
+            let Ok(x) = next else {
+                break; // belt shut down = no more jobs
+            };
             let t = x.task;
             let a = p.start_task(w, &t);
             t.run();

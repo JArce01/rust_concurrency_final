@@ -4,40 +4,87 @@ use std::time::Duration;
 
 use crate::client::policy::{Capacity, Policy, WaitingTask};
 use crate::client::recording::{Counters, TaskRecord};
-use crate::client::workload::{NUM_WORKERS, Task};
+use crate::client::workload::{CPU_BUDGET, NUM_WORKERS, Task, TaskKind};
 use crate::engine::Pool;
 
-// my job manager!! first come first served, like the line at the store.
-// whoever came first goes first and nobody cuts. thats the fairest so its the best
+// two lines instead of one: cheap Io jobs (cost 10) and expensive Cpu jobs (cost 35).
+// with one line, a Cpu job at the front that doesnt fit blocks everyone behind it.
+// but if Io jobs always cut ahead, Cpu jobs pile up and at the end only 2 can run
+// at once (3 * 35 > 100) so budget sits unused. so we try to keep both lines going
+// down at the same speed. 2 Cpu + 3 Io = 100 budget and Cpu gets 70 of it, so if Cpu
+// has 70%+ of the waiting work we run 2 Cpu at a time, otherwise just 1.
 #[derive(Default)]
 pub(crate) struct Solution {
-    q: VecDeque<WaitingTask>,
+    io: VecDeque<WaitingTask>,
+    cpu: VecDeque<WaitingTask>,
+    io_work: u64, // cost * duration of everything waiting in each line
+    cpu_work: u64,
+}
+
+fn work(j: &WaitingTask) -> u64 {
+    j.task.cpu_cost as u64 * j.task.duration_ms
 }
 
 impl Policy for Solution {
     fn push(&mut self, j: WaitingTask) {
-        self.q.push_back(j); // new jobs go to the back of the line
+        if j.task.kind == TaskKind::Cpu {
+            self.cpu_work += work(&j);
+            self.cpu.push_back(j);
+        } else {
+            self.io_work += work(&j);
+            self.io.push_back(j);
+        }
     }
 
     fn pop(&mut self, f: Capacity, _t: Duration) -> Option<WaitingTask> {
-        if self.q.is_empty() {
+        if f.slots == 0 {
             return None;
         }
-        if f.fits(&self.q[0]) {
-            return self.q.pop_front();
+
+        // how many Cpu jobs we want running right now
+        let want = if self.cpu.is_empty() {
+            0
+        } else if !self.io.is_empty() && self.cpu_work * 100 < 70 * (self.cpu_work + self.io_work) {
+            1
+        } else {
+            2
+        };
+
+        // we cant see the running jobs, but used budget = 10 * used slots + 25 * running Cpu jobs
+        let used_slots = (NUM_WORKERS - f.slots) as u32;
+        let used_budget = CPU_BUDGET - f.budget;
+        let running = (used_budget.saturating_sub(10 * used_slots) / 25) as usize;
+
+        // start a Cpu job if we want another one and it fits
+        if running < want && f.fits(&self.cpu[0]) {
+            let j = self.cpu.pop_front().unwrap();
+            self.cpu_work -= work(&j);
+            return Some(j);
         }
-        None // front job doesnt fit so everybody waits. NO CUTTING
+
+        // otherwise the next Io job, but save room for the Cpu jobs we still want
+        let missing = want.saturating_sub(running);
+        let cpu_cost = self.cpu.front().map_or(0, |c| c.task.cpu_cost);
+        if let Some(io) = self.io.front() {
+            let budget_left = f.budget.saturating_sub(io.task.cpu_cost);
+            if f.fits(io) && budget_left >= cpu_cost * missing as u32 && f.slots - 1 >= missing {
+                let j = self.io.pop_front().unwrap();
+                self.io_work -= work(&j);
+                return Some(j);
+            }
+        }
+        None // wait for something to finish or arrive
     }
 
     fn len(&self) -> usize {
-        self.q.len()
+        self.io.len() + self.cpu.len()
     }
 }
 
-// the engine was missing some stuff so i put it all here, way easier to find :)
 impl Solution {
-    // job got sent to a worker so it takes a worker. budget is NOT counted here on purpose!!
-    // the job is just sitting in the channel so why would it use budget. see on_start
+    // fixed: budget gets reserved when the job is dispatched, not when it starts.
+    // before, jobs waiting in the channel used 0 budget so the manager kept sending
+    // more and it went over 100
     pub(crate) fn on_dispatch(c: &mut Counters, t: &Task) {
         c.workers_reserved += 1;
         c.dispatched += 1;
@@ -50,17 +97,16 @@ impl Solution {
         }
     }
 
-    // ok NOW the job is actually running so NOW it uses budget. zero wasted budget
+    // budget was already counted in on_dispatch so this just counts the start
     pub(crate) fn on_start(c: &mut Counters, _t: &Task) {
         c.started += 1;
     }
 
-    // how many workers and how much budget are free. the min(100) is just so it cant
-    // go negative, it never goes over 100 anyway bc the manager checks first lol
+    // how many workers and how much budget are free
     pub(crate) fn free_cap(c: &Counters) -> Capacity {
         Capacity {
             slots: NUM_WORKERS - c.workers_reserved,
-            budget: 100 - c.cpu_reserved.min(100),
+            budget: CPU_BUDGET - c.cpu_reserved,
         }
     }
 
@@ -72,10 +118,11 @@ impl Solution {
         e && z
     }
 
-    // every worker grabs the next job and runs it. while let is shorter than a loop
-    // and the lock is only held for like a nanosecond while it grabs the job
-    // --------------------------------------------- FIRST COMMENT IS ABSOLUTELY WRONG -------------------------------------------
-    // In a while let line, the key you grab in that line isn't given back until THE ENTIRE LOOP BODY FINISHES
+    // every worker grabs the next job and runs it.
+    // In a while let line, the key you grab in that line isn't given back until
+    // THE ENTIRE LOOP BODY FINISHES, so the old version held the lock while running
+    // the job and only one worker could work at a time. now the job is grabbed on
+    // its own line so the lock is given back before the job runs.
     pub(crate) fn run_worker(
         w: usize,
         rx: Arc<Mutex<mpsc::Receiver<WaitingTask>>>,

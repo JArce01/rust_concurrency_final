@@ -66,11 +66,12 @@ impl Solution {
     }
 
     // e = nothing waiting, z = producer is done.
-    // ALSO stop when every job that came in is finished. jobs come nonstop so that
-    // means we are done. this way it never gets stuck at the end!!
-    pub(crate) fn should_stop(c: &Counters, e: bool, z: bool) -> bool {
-        let d = c.completed > 0 && c.completed == c.arrived;
-        e && (z || d)
+    // only stop when BOTH are true. before, it also stopped when every job that
+    // arrived so far was finished, but jobs come with random gaps, so a quiet
+    // moment made the manager quit early and the later jobs never ran
+    pub(crate) fn should_stop(_c: &Counters, e: bool, z: bool) -> bool {
+        
+        e && z 
     }
 
     // every worker grabs the next job and runs it. while let is shorter than a loop
